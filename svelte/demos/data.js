@@ -342,12 +342,6 @@ const links = [
 		type: "e2s",
 	},
 	{
-		id: 2,
-		source: 11,
-		target: 12,
-		type: "e2s",
-	},
-	{
 		id: 3,
 		source: 110,
 		target: 111,

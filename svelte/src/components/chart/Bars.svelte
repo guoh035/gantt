@@ -17,6 +17,7 @@
 		baselines,
 		_selected: selected,
 		_scrollTask: scrollTask,
+		cellHeight,
 	} = api.getReactiveState();
 
 	// let tasks = $derived($rTasks.slice($area.start, $area.end));
@@ -30,6 +31,8 @@
 
 	// link creation
 	let linkFrom = $state();
+	// link drag creation
+	let linkDrag = $state(null);
 	// task moving
 	let taskMove = $state(null);
 	let progressFrom = null;
@@ -63,6 +66,34 @@
 		const css = point.target.classList;
 
 		if (!readonly) {
+			// Check if link endpoint was clicked
+			if (css.contains("wx-link")) {
+				const fromStart = css.contains("wx-left");
+				const rect = point.target.getBoundingClientRect();
+				const start = {
+					x: rect.left + rect.width / 2,
+					y: rect.top + rect.height / 2,
+				};
+
+				linkDrag = {
+					sourceId: id,
+					fromStart,
+					start,
+					end: start,
+					box: getChartBox(),
+				};
+
+				// console.log("Link drag started:", {
+				// 	sourceId: id,
+				// 	fromStart,
+				// 	start,
+				// 	box: linkDrag.box,
+				// });
+
+				startDrag();
+				return; // Prevent executing task bar length modification logic
+			}
+
 			if (css.contains("wx-progress-marker")) {
 				const { progress } = api.getTask(id);
 				progressFrom = {
@@ -88,6 +119,70 @@
 			}
 			startDrag();
 		}
+	}
+
+	function getChartBox() {
+		// Get the chart area bounding box, used for calculating draft link position
+		const area = container?.parentElement; // .wx-area
+		if (area) {
+			const rect = area.getBoundingClientRect();
+			return {
+				left: rect.left || 0,
+				top: rect.top || 0,
+				width: rect.width || 0,
+				height: rect.height || 0,
+			};
+		}
+		return { left: 0, top: 0, width: 0, height: 0 };
+	}
+
+	function calculateDraftLinkPath(start, end, fromStart, toStart, box) {
+		// More accurate draft link path calculation, supporting horizontal and vertical links
+		// cellHeight might be a Svelte store, need to safely get its value
+		let cellHeightValue = cellHeight;
+		if (
+			typeof cellHeightValue === "object" &&
+			typeof cellHeightValue.subscribe === "function"
+		) {
+			// Svelte store, try to get value synchronously
+			let tmp = 30;
+			cellHeightValue.subscribe(v => {
+				tmp = v;
+			})();
+			cellHeightValue = tmp;
+		}
+		if (typeof cellHeightValue !== "number" || isNaN(cellHeightValue))
+			cellHeightValue = 30;
+		const offsetY = Math.round(cellHeightValue / 2);
+		// Validate parameters
+		if (
+			!start ||
+			!end ||
+			!box ||
+			typeof start.x !== "number" ||
+			typeof start.y !== "number" ||
+			typeof end.x !== "number" ||
+			typeof end.y !== "number" ||
+			typeof box.left !== "number" ||
+			typeof box.top !== "number"
+		) {
+			return { x1: 0, y1: 0, x2: 0, y2: 0 };
+		}
+
+		// Calculate start and end points (endpoint type determines offset and center point)
+		let sx = start.x - box.left;
+		let sy = start.y - box.top;
+		let ex = end.x - box.left;
+		let ey = end.y - box.top;
+
+		// Ensure coordinates are non-negative
+		sx = Math.max(0, sx);
+		sy = Math.max(0, sy);
+		ex = Math.max(0, ex);
+		ey = Math.max(0, ey);
+
+		// Return coordinates required for SVG line
+		return { x1: sx, y1: sy, x2: ex, y2: ey };
 	}
 
 	function getMoveMode(node, e, task) {
@@ -121,6 +216,46 @@
 		const { clientX } = point;
 
 		if (!readonly) {
+			// Handle link dragging
+			if (linkDrag) {
+				linkDrag.box = getChartBox();
+				linkDrag.end = { x: point.clientX, y: point.clientY };
+				// Calculate draft link path
+				const coords = calculateDraftLinkPath(
+					linkDrag.start,
+					linkDrag.end,
+					linkDrag.fromStart,
+					false, // Draft link assumes target is end point
+					linkDrag.box
+				);
+				linkDrag.draft = {
+					...coords,
+					box: linkDrag.box,
+				};
+
+				// Debug info
+				// console.log(
+				// 	"Link drag move - linkDrag.draft:",
+				// 	$state.snapshot(linkDrag.draft)
+				// );
+
+				if (
+					isNaN(coords.x1) ||
+					isNaN(coords.y1) ||
+					isNaN(coords.x2) ||
+					isNaN(coords.y2)
+				) {
+					console.warn("Invalid coordinates:", {
+						start: linkDrag.start,
+						end: linkDrag.end,
+						box: linkDrag.box,
+						coords,
+						cellHeight,
+					});
+				}
+				return;
+			}
+
 			if (progressFrom) {
 				const { node, x, id } = progressFrom;
 				const dx = (progressFrom.dx = clientX - x);
@@ -195,21 +330,115 @@
 		}
 	}
 
-	function mouseup() {
-		up();
+	function mouseup(e) {
+		up(e);
 	}
 
-	function touchend() {
+	function touchend(e) {
 		touched = null;
 		if (touchTimer) {
 			clearTimeout(touchTimer);
 			touchTimer = null;
 		}
 
-		up();
+		up(e);
 	}
 
-	function up() {
+	function up(e) {
+		// Handle link drag end
+		if (linkDrag) {
+			let targetNode = e
+				? document.elementFromPoint(e.clientX, e.clientY)
+				: null;
+			// Mouse on wx-bar will auto-connect to its left endpoint, no need to be precise on wx-link
+			if (targetNode) {
+				// Mouse on wx-bar or any internal element will auto-connect to its left endpoint
+				let barNode = targetNode.closest(".wx-bar");
+				if (barNode) {
+					const leftLink = barNode.querySelector(".wx-link.wx-left");
+					if (leftLink) targetNode = leftLink;
+					else targetNode = null;
+				} else {
+					// Only allow left endpoint
+					if (
+						!targetNode.classList.contains("wx-link") ||
+						!targetNode.classList.contains("wx-left")
+					) {
+						targetNode = null;
+					}
+				}
+			}
+			let created = false;
+
+			// console.log("Link drag end - event:", e);
+			// console.log("Link drag end - targetNode:", targetNode);
+			// console.log(
+			// 	"Link drag end - targetNode classes:",
+			// 	targetNode?.classList
+			// );
+			// console.log(
+			// 	"Link drag end - targetNode tagName:",
+			// 	targetNode?.tagName
+			// );
+
+			if (targetNode && targetNode.classList.contains("wx-link")) {
+				const bar = targetNode.closest(".wx-bar");
+				const targetId = getID(bar);
+				const toStart = targetNode.classList.contains("wx-left");
+
+				// console.log("Target found:", {
+				// 	targetId,
+				// 	toStart,
+				// 	sourceId: linkDrag.sourceId,
+				// });
+
+				if (
+					targetId &&
+					targetId !== linkDrag.sourceId &&
+					!alreadyLinked(
+						targetId,
+						toStart,
+						linkDrag.sourceId,
+						linkDrag.fromStart
+					)
+				) {
+					const linkType = getLinkType(linkDrag.fromStart, toStart);
+					// console.log("Creating link:", {
+					// 	source: linkDrag.sourceId,
+					// 	target: targetId,
+					// 	type: linkType,
+					// });
+
+					api.exec("add-link", {
+						link: {
+							source: linkDrag.sourceId,
+							target: targetId,
+							type: linkType,
+						},
+					});
+					created = true;
+				} else {
+					console.warn("Link creation blocked:", {
+						hasTargetId: !!targetId,
+						isSameTask: targetId === linkDrag.sourceId,
+						alreadyLinked: alreadyLinked(
+							targetId,
+							toStart,
+							linkDrag.sourceId,
+							linkDrag.fromStart
+						),
+					});
+				}
+			} else {
+				console.warn("No valid target found or not allowed to link");
+			}
+
+			linkDrag = null;
+			endDrag();
+			ignoreNextClick = true; // Prevent triggering click event
+			return;
+		}
+
 		if (progressFrom) {
 			const { dx, id, marker, value } = progressFrom;
 			progressFrom = null;
@@ -324,17 +553,19 @@
 		return types[(fromStart ? 1 : 0) + (toStart ? 0 : 2)];
 	}
 
-	function alreadyLinked(target, toStart) {
-		const source = linkFrom.id;
-		const fromStart = linkFrom.start;
+	function alreadyLinked(target, toStart, sourceId = null, fromStart = null) {
+		// Support drag mode if sourceId and fromStart parameters are provided
+		const source = sourceId || linkFrom?.id;
+		const fromStartValue = fromStart !== null ? fromStart : linkFrom?.start;
 
+		if (!source) return false;
 		if (target === source) return true;
 
 		return $rLinks.find(l => {
 			return (
 				l.target == target &&
 				l.source == source &&
-				l.type === getLinkType(fromStart, toStart)
+				l.type === getLinkType(fromStartValue, toStart)
 			);
 		});
 	}
@@ -396,6 +627,7 @@
 >
 	{#each tasks as task (task.id)}
 		{#if !task.$skip}
+			<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 			<div
 				class="wx-bar wx-{taskTypeCss(task.type)}"
 				class:wx-touch={touched && taskMove && task.id == taskMove.id}
@@ -415,6 +647,9 @@
 						class:wx-selected={linkFrom &&
 							linkFrom.id === task.id &&
 							linkFrom.start}
+						class:wx-drag-source={linkDrag &&
+							linkDrag.sourceId === task.id &&
+							linkDrag.fromStart}
 					>
 						<div class="wx-inner"></div>
 					</div>
@@ -466,6 +701,9 @@
 						class:wx-selected={linkFrom &&
 							linkFrom.id === task.id &&
 							!linkFrom.start}
+						class:wx-drag-source={linkDrag &&
+							linkDrag.sourceId === task.id &&
+							!linkDrag.fromStart}
 					>
 						<div class="wx-inner"></div>
 					</div>
@@ -480,6 +718,22 @@
 			></div>
 		{/if}
 	{/each}
+
+	<!-- Draft link SVG -->
+	{#if linkDrag?.draft && !isNaN(linkDrag.draft.x1) && !isNaN(linkDrag.draft.y1) && !isNaN(linkDrag.draft.x2) && !isNaN(linkDrag.draft.y2)}
+		<svg
+			class="wx-links-draft"
+			style="position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;z-index:20;"
+		>
+			<line
+				class="wx-line wx-draft"
+				x1={linkDrag?.draft?.x1}
+				y1={linkDrag?.draft?.y1}
+				x2={linkDrag?.draft?.x2}
+				y2={linkDrag?.draft?.y2}
+			/>
+		</svg>
+	{/if}
 </div>
 
 <style>
@@ -699,6 +953,16 @@
 		border-color: inherit;
 	}
 
+	.wx-link.wx-drag-source {
+		opacity: 1;
+		border-color: var(--wx-color-primary);
+		background-color: var(--wx-color-primary);
+	}
+
+	.wx-link.wx-drag-source .wx-inner {
+		border-color: white;
+	}
+
 	.wx-milestone .wx-link.wx-left {
 		left: -16px;
 	}
@@ -719,5 +983,20 @@
 	.wx-milestone:focus .wx-content {
 		outline: 1px solid var(--wx-color-primary);
 		outline-offset: 1.6px;
+	}
+
+	/* Draft link styles */
+	.wx-links-draft {
+		position: absolute;
+		pointer-events: none;
+		z-index: 20;
+	}
+
+	.wx-links-draft .wx-line.wx-draft {
+		stroke: var(--wx-gantt-link-color);
+		stroke-width: 2;
+		fill: transparent;
+		stroke-dasharray: 4 4;
+		opacity: 0.7;
 	}
 </style>
